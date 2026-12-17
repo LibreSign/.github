@@ -29,9 +29,11 @@ this repository only, so no code repository holds organization credentials.
 
 Replays are safe:
 
-- a pending invitation is never sent twice; if its welcome comment is missing
-  (for example, the comment failed right after the invitation), the next run
-  posts only the comment;
+- a pending invitation is never sent twice. The welcome comment is retried
+  three times right after the invitation; if it still fails, the run fails and
+  the next run posts only the comment while the invitation is pending. If the
+  person accepts before that, the welcome is skipped: an active member cannot be
+  told apart from someone who joined before this automation;
 - a person who declines or lets the invitation expire is not invited again for
   a pull request that already has the welcome marker, only after a later
   merged pull request. Add them to `excluded_logins` if they ask not to be

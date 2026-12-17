@@ -65,6 +65,7 @@ function isHuman(user) {
 export async function inviteMergedContributors({
   policy, token, apply = false, now = Date.now(), fetchImpl = fetch,
   baseUrl = 'https://api.github.com', log = () => {},
+  sleep = (ms) => new Promise((done) => setTimeout(done, ms)),
 }) {
   if (typeof token !== 'string' || token.length < 8 || !/^https:\/\//.test(baseUrl)) {
     throw new Error('Missing member invitation credentials');
@@ -126,9 +127,20 @@ export async function inviteMergedContributors({
     return comments.some((comment) => typeof comment?.body === 'string' &&
       comment.body.includes(WELCOME_MARKER) && comment.user?.type === 'Bot');
   };
-  const comment = (pull) => api('POST',
-    `/repos/${org}/${encodeURIComponent(pull.repo)}/issues/${pull.number}/comments`,
-    { body: welcomeComment(pull.login, policy) });
+  // Retry the welcome right away: once the person accepts the invitation, a later run can no
+  // longer tell them apart from members who joined before this automation existed.
+  const comment = async (pull) => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await api('POST',
+          `/repos/${org}/${encodeURIComponent(pull.repo)}/issues/${pull.number}/comments`,
+          { body: welcomeComment(pull.login, policy) });
+      } catch (error) {
+        if (attempt >= 3) throw error;
+        await sleep(attempt * 5_000);
+      }
+    }
+  };
 
   const report = {
     candidates: authors.size, alreadyMembers: 0, alreadyProcessed: 0,

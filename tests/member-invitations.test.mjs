@@ -28,13 +28,13 @@ const pr = (login, number, { repo = 'libresign', type = 'User', id = 1000, merge
   pull_request: { merged_at: mergedAt ?? `2026-12-15T${String(number % 24).padStart(2, '0')}:00:00Z` },
 });
 
-function fakeGithub({ items = [], members = [], pending = [], incomplete = false, comments = {}, failComment = false } = {}) {
+function fakeGithub({ items = [], members = [], pending = [], incomplete = false, comments = {}, failComment = 0 } = {}) {
   const calls = [];
   const writes = [];
   const memberSet = new Set(members.map((login) => login.toLowerCase()));
   const pendingSet = new Set(pending.map((login) => login.toLowerCase()));
   const commentStore = new Map(Object.entries(comments));
-  let failNextComment = failComment;
+  let commentFailures = failComment;
   const fetchImpl = async (url, options) => {
     const target = new URL(url);
     calls.push({ method: options.method, path: target.pathname, query: decodeURIComponent(target.search) });
@@ -52,8 +52,8 @@ function fakeGithub({ items = [], members = [], pending = [], incomplete = false
     }
     if (options.method === 'POST') {
       const body = JSON.parse(options.body);
-      if (commentPath && failNextComment) {
-        failNextComment = false;
+      if (commentPath && commentFailures > 0) {
+        commentFailures--;
         return new Response('{}', { status: 502 });
       }
       writes.push({ path: target.pathname, body });
@@ -73,6 +73,7 @@ function fakeGithub({ items = [], members = [], pending = [], incomplete = false
 
 const run = (github, apply = false, currentPolicy = policy) => inviteMergedContributors({
   policy: currentPolicy, token: 'synthetic-token', apply, now, fetchImpl: github.fetchImpl,
+  sleep: async () => {},
 });
 const welcomeOn = (key) => ({ [key]: [{ body: `Thanks!\n${WELCOME_MARKER}`, user: { type: 'Bot' } }] });
 
@@ -151,8 +152,16 @@ test('replay is idempotent: a pending invitation with its welcome is left alone'
   assert.equal(github.writes.length, 2);
 });
 
+test('a transient welcome failure is retried in the same run', async () => {
+  const github = fakeGithub({ items: [pr('new-person', 10)], failComment: 2 });
+  const report = await run(github, true);
+  assert.deepEqual(report.invited, [{ login: 'new-person', pullRequest: 'LibreSign/libresign#10' }]);
+  assert.deepEqual(github.writes.map(({ path }) => path),
+    ['/orgs/LibreSign/invitations', '/repos/LibreSign/libresign/issues/10/comments']);
+});
+
 test('a welcome that failed after the invitation is posted on a later run without a second invitation', async () => {
-  const github = fakeGithub({ items: [pr('new-person', 10)], failComment: true });
+  const github = fakeGithub({ items: [pr('new-person', 10)], failComment: 3 });
   await assert.rejects(run(github, true));
   assert.deepEqual(github.writes.map(({ path }) => path), ['/orgs/LibreSign/invitations']);
   const second = await run(github, true);
