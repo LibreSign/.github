@@ -1,0 +1,10 @@
+{
+  "schema_version": 1,
+  "organization": "LibreSign",
+  "merged_after": "2026-12-17T00:00:00Z",
+  "lookback_days": 7,
+  "max_invitations_per_run": 10,
+  "excluded_logins": [],
+  "governance_url": "https://docs.libresign.coop/main/developer_manual/community-governance.html",
+  "community_url": "https://t.me/libresign"
+}
