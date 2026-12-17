@@ -11,6 +11,8 @@ This repository validates its LibreSign-specific integration:
   dry-runs;
 - manual reconciliation remains dry-run unless `apply=true` is explicitly
   selected;
-- GitHub App credentials are protected by the `ruleset-sync` environment.
+- GitHub App credentials are protected by the `ruleset-sync` environment;
+- `tests/member-invitations.test.mjs` covers the member invitation script
+  offline, including report-only mode, idempotency and the per-run limit.
 
 Third-party Actions are pinned to full commit SHAs.

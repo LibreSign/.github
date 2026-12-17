@@ -1,0 +1,54 @@
+name: Invite contributors as organization members
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: Send invitations and welcome comments (manual runs only report by default)
+        required: false
+        type: boolean
+        default: false
+  schedule:
+    - cron: '41 * * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: member-invitations
+  cancel-in-progress: false
+
+jobs:
+  invite:
+    name: Invite authors of merged pull requests
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      vars.MEMBER_INVITE_ENABLED == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: member-invitations
+    steps:
+      - name: Checkout declarative policy
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Authenticate dedicated member invitation GitHub App
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # zizmor: ignore[github-app] dedicated member-invitation App (v3.3.0)
+        with:
+          client-id: ${{ vars.MEMBER_INVITE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.MEMBER_INVITE_APP_PRIVATE_KEY }}
+          owner: LibreSign
+          # The dedicated App must have ONLY organization Members: write and
+          # repository Pull requests: write. Never reuse the ruleset manager.
+          permission-members: write
+          permission-pull-requests: write
+
+      - name: Invite new contributors
+        env:
+          MEMBER_INVITE_TOKEN: ${{ steps.app-token.outputs.token }}
+          MEMBER_INVITE_ORGANIZATION: LibreSign
+          # Scheduled runs only send invitations once MEMBER_INVITE_AUTO_APPLY is enabled.
+          MEMBER_INVITE_APPLY: ${{ (github.event_name == 'schedule' && vars.MEMBER_INVITE_AUTO_APPLY == 'true') || inputs.apply == true }}
+        run: node scripts/invite-merged-contributors.mjs
