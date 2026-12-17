@@ -15,18 +15,27 @@ this repository only, so no code repository holds organization credentials.
 `scripts/invite-merged-contributors.mjs`:
 
 1. searches public pull requests in the organization merged since the later of
-   `merged_after` and `lookback_days` ago;
+   `merged_after` and `lookback_days` ago, and stops without changing anything
+   if GitHub reports incomplete search results;
 2. ignores bots, logins listed in `excluded_logins`, people who are already
    members and people with a pending invitation;
 3. invites each remaining author as a plain member, at most
    `max_invitations_per_run` per run;
-4. comments on that person's earliest merged pull request in the window with a
-   welcome message pointing to the governance policy and the community group.
+4. comments on that person's earliest merged pull request in the window (by
+   merge time) with a welcome message pointing to the governance policy and the
+   community group. The comment carries a hidden
+   `<!-- libresign-member-invitation -->` marker, which is how later runs know
+   a pull request was already handled.
 
-A pending invitation counts as "already invited", so replays do not send a
-second invitation or comment. A person who declines or lets the invitation
-expire is invited again after a later merged pull request; add them to
-`excluded_logins` if they ask not to be invited.
+Replays are safe:
+
+- a pending invitation is never sent twice; if its welcome comment is missing
+  (for example, the comment failed right after the invitation), the next run
+  posts only the comment;
+- a person who declines or lets the invitation expire is not invited again for
+  a pull request that already has the welcome marker, only after a later
+  merged pull request. Add them to `excluded_logins` if they ask not to be
+  invited at all.
 
 ## Modes
 

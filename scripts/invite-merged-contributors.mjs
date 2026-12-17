@@ -11,6 +11,7 @@ import { fileURLToPath } from 'node:url';
 
 const LOGIN_PATTERN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 const ISO_PATTERN = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/;
+export const WELCOME_MARKER = '<!-- libresign-member-invitation -->';
 const KEYS = ['community_url', 'excluded_logins', 'governance_url', 'lookback_days',
   'max_invitations_per_run', 'merged_after', 'organization', 'schema_version'];
 
@@ -51,6 +52,8 @@ export function welcomeComment(login, policy) {
       `(contributor → member → reviewer → maintainer) is described here: ${policy.governanceUrl}`,
     '',
     `The community group (${policy.communityUrl}) is always open if you'd like to ask questions or just chat with us.`,
+    '',
+    WELCOME_MARKER,
   ].join('\n');
 }
 
@@ -88,45 +91,97 @@ export async function inviteMergedContributors({
   const org = encodeURIComponent(policy.organization);
   const query = encodeURIComponent(`org:${policy.organization} is:pr is:merged is:public merged:>=${sinceText}`);
 
-  // Oldest merge first, so each person is welcomed on their earliest pull request in the window.
-  const candidates = new Map();
+  // Collect every merged pull request in the window. Partial search results are never acted on.
+  const pulls = [];
   for (let page = 1; page <= 10; page++) {
-    const result = await api('GET', `/search/issues?q=${query}&sort=created&order=asc&per_page=100&page=${page}`);
+    const result = await api('GET', `/search/issues?q=${query}&sort=updated&order=asc&per_page=100&page=${page}`);
     if (!result || !Array.isArray(result.items)) throw new Error('Unexpected search result');
+    if (result.incomplete_results !== false) throw new Error('Incomplete search results; nothing was changed');
     for (const item of result.items) {
       const user = item.user;
       if (!isHuman(user) || user.login.endsWith('[bot]')) continue;
-      const key = user.login.toLowerCase();
-      if (policy.excluded.has(key) || candidates.has(key)) continue;
+      if (policy.excluded.has(user.login.toLowerCase())) continue;
       const match = /^https:\/\/api\.github\.com\/repos\/([^/]+)\/([^/]+)$/.exec(item.repository_url ?? '');
-      if (!match || match[1] !== policy.organization || !Number.isInteger(item.number)) continue;
-      candidates.set(key, { login: user.login, id: user.id, repo: match[2], number: item.number });
+      const mergedAt = Date.parse(item.pull_request?.merged_at ?? '');
+      if (!match || match[1] !== policy.organization || !Number.isInteger(item.number) ||
+          !Number.isFinite(mergedAt)) continue;
+      pulls.push({ login: user.login, id: user.id, repo: match[2], number: item.number, mergedAt });
     }
     if (result.items.length < 100) break;
+    if (page === 10) throw new Error('Too many merged pull requests to review in one run');
   }
 
-  const report = { candidates: candidates.size, alreadyMembers: 0, wouldInvite: [], invited: [], skippedByLimit: 0 };
-  for (const candidate of candidates.values()) {
-    // Active members and pending invitations both answer 200; only 404 means "not yet invited".
-    const membership = await api('GET', `/orgs/${org}/memberships/${encodeURIComponent(candidate.login)}`, null, true);
-    if (membership) {
+  // Group by author, ordered by actual merge time.
+  const authors = new Map();
+  for (const pull of pulls.sort((a, b) => a.mergedAt - b.mergedAt || a.number - b.number)) {
+    const key = pull.login.toLowerCase();
+    if (!authors.has(key)) authors.set(key, []);
+    authors.get(key).push(pull);
+  }
+
+  const welcomed = async (pull) => {
+    const path = `/repos/${org}/${encodeURIComponent(pull.repo)}/issues/${pull.number}/comments?per_page=100`;
+    const comments = await api('GET', path);
+    if (!Array.isArray(comments)) throw new Error('Unexpected comment listing');
+    return comments.some((comment) => typeof comment?.body === 'string' &&
+      comment.body.includes(WELCOME_MARKER) && comment.user?.type === 'Bot');
+  };
+  const comment = (pull) => api('POST',
+    `/repos/${org}/${encodeURIComponent(pull.repo)}/issues/${pull.number}/comments`,
+    { body: welcomeComment(pull.login, policy) });
+
+  const report = {
+    candidates: authors.size, alreadyMembers: 0, alreadyProcessed: 0,
+    wouldInvite: [], invited: [], wouldWelcome: [], welcomed: [], skippedByLimit: 0,
+  };
+  for (const authorPulls of authors.values()) {
+    const { login, id } = authorPulls[0];
+    // Active members and pending invitations both answer 200; 404 means no current invitation.
+    const membership = await api('GET', `/orgs/${org}/memberships/${encodeURIComponent(login)}`, null, true);
+    if (membership && membership.state !== 'pending') {
       report.alreadyMembers++;
+      continue;
+    }
+    // Pull requests after the last one already welcomed by this automation.
+    let lastWelcomed = -1;
+    for (let index = authorPulls.length - 1; index >= 0; index--) {
+      if (await welcomed(authorPulls[index])) {
+        lastWelcomed = index;
+        break;
+      }
+    }
+    if (membership) {
+      // Pending invitation: only make sure the welcome was posted (it may have failed after inviting).
+      report.alreadyMembers++;
+      if (lastWelcomed >= 0) continue;
+      const target = authorPulls[0];
+      const ref = `${policy.organization}/${target.repo}#${target.number}`;
+      report.wouldWelcome.push({ login, pullRequest: ref });
+      log(`${apply ? 'Welcoming' : 'Would welcome'} ${login} (${ref})`);
+      if (!apply) continue;
+      await comment(target);
+      report.welcomed.push({ login, pullRequest: ref });
+      continue;
+    }
+    // Not a member and not invited: a declined or expired invitation is renewed only
+    // after a pull request merged later than the one already welcomed.
+    const target = authorPulls[lastWelcomed + 1];
+    if (!target) {
+      report.alreadyProcessed++;
       continue;
     }
     if (report.wouldInvite.length >= policy.maxInvitations) {
       report.skippedByLimit++;
       continue;
     }
-    const ref = `${policy.organization}/${candidate.repo}#${candidate.number}`;
-    report.wouldInvite.push({ login: candidate.login, pullRequest: ref });
-    log(`${apply ? 'Inviting' : 'Would invite'} ${candidate.login} (${ref})`);
+    const ref = `${policy.organization}/${target.repo}#${target.number}`;
+    report.wouldInvite.push({ login, pullRequest: ref });
+    log(`${apply ? 'Inviting' : 'Would invite'} ${login} (${ref})`);
     if (!apply) continue;
     // Plain membership only: never pass team_ids or any other role.
-    await api('POST', `/orgs/${org}/invitations`, { invitee_id: candidate.id, role: 'direct_member' });
-    await api('POST',
-      `/repos/${org}/${encodeURIComponent(candidate.repo)}/issues/${candidate.number}/comments`,
-      { body: welcomeComment(candidate.login, policy) });
-    report.invited.push({ login: candidate.login, pullRequest: ref });
+    await api('POST', `/orgs/${org}/invitations`, { invitee_id: id, role: 'direct_member' });
+    await comment(target);
+    report.invited.push({ login, pullRequest: ref });
   }
   return report;
 }
@@ -139,8 +194,11 @@ async function main() {
     policy, token: process.env.MEMBER_INVITE_TOKEN, apply,
     log: (line) => process.stdout.write(`${line}\n`),
   });
+  const invited = apply ? report.invited.length : report.wouldInvite.length;
+  const welcomes = apply ? report.welcomed.length : report.wouldWelcome.length;
   process.stdout.write(`Checked ${report.candidates} author(s): ${report.alreadyMembers} already member or invited, ` +
-    `${apply ? report.invited.length + ' invited' : report.wouldInvite.length + ' would be invited'}` +
+    `${report.alreadyProcessed} already welcomed, ${invited} ${apply ? 'invited' : 'would be invited'}, ` +
+    `${welcomes} missing welcome(s) ${apply ? 'posted' : 'to post'}` +
     `${report.skippedByLimit ? `, ${report.skippedByLimit} left for the next run` : ''}.\n`);
 }
 
